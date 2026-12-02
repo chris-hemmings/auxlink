@@ -349,10 +349,38 @@ def usbc_repair(force=False):
 
 
 # Last USB-C recovery note for Status (manual Re-plug / Check and fix only).
-# Nothing re-plugs USB-C automatically: a soft UDC toggle isn't a real unplug
-# on some head units, made a flaky link worse, and never brought a stopped
-# Phone Link back. The Pi just keeps the link up and keeps listening.
 USBC_SILENT = {"note": "", "note_at": 0.0}
+
+# Auto re-advertise the USB-C gadget, but ONLY for the cold-start race: the
+# SMO powers the Pi, so on a car start the Pi boots and advertises its sound
+# card seconds before the SMO's Android USB host / Phone Link are ready to use
+# it. The host then never starts sending audio and the link sits dead until a
+# manual restart of the Pi or the SMO - both of which fix it, which is exactly
+# what a software re-advertise (auxlink-usb-gadget.sh repair --force: soft
+# UDC replug, escalating to a full rebuild) does without a reboot.
+#
+# Deliberately scoped to "no audio has EVER arrived since this boot": once the
+# link has carried sound once, we leave it alone. A *running-then-silent* link
+# mid-drive is a different failure where a soft replug was found not to help
+# and to make a flaky link worse, so that case still just keeps listening.
+# USBC_AUTO_REPLUG=0 turns this off.
+USBC_BOOT = {"ever_sound": False, "attempts": 0, "last": 0.0, "said": False}
+
+
+def usbc_host_state():
+    """(configured, card): has the USB host enumerated/configured the gadget,
+    and is the UAC sound card present. Cheap - just reads sysfs/procfs."""
+    state = ""
+    for u in glob.glob("/sys/class/udc/*/state"):
+        try:
+            state = open(u).read().strip()
+        except OSError:
+            pass
+    try:
+        card = bool(re.search(r"UAC[12]", open("/proc/asound/cards").read()))
+    except OSError:
+        card = False
+    return state == "configured", card
 
 
 class UsbcMic:
@@ -2951,6 +2979,11 @@ def main():
             if up and was is not True:   # (re)connected
                 for delay in (4000, 9000):   # two tries: land after the car re-subscribes
                     GLib.timeout_add(delay, player.reannounce_art)
+                # A fresh drive: re-arm the USB-C cold-start watchdog. The SMO
+                # may have just powered the Pi and not be ready to drive the
+                # sound card yet; give it a grace window, then re-advertise.
+                USBC_BOOT.update(ever_sound=False, attempts=0, said=False,
+                                 since=time.monotonic())
 
     if car_dev:
         bus.add_signal_receiver(car_props_changed, signal_name="PropertiesChanged",
@@ -3293,6 +3326,61 @@ def main():
     player.cover_check()
     GLib.timeout_add(1000, player.cover_check)
     GLib.timeout_add(500, Notify().tick)
+
+    USBC_BOOT["since"] = time.monotonic()
+
+    def usbc_boot_watchdog():
+        """Cold-start race recovery (MUSIC_SOURCE=usbc): the SMO powers the Pi,
+        so on a car start the Pi advertises its sound card before the SMO's USB
+        host / Phone Link are ready. If audio never starts for a drive, re-plug
+        the gadget in software (what restarting the Pi or SMO does by hand).
+        Stands down for good once sound has arrived once this drive."""
+        if MUSIC_SOURCE != "usbc" or load_conf().get("USBC_AUTO_REPLUG", "1") == "0":
+            return True
+        if player.present:
+            USBC_BOOT["ever_sound"] = True
+        # Only the cold-start window: never touch a link that has worked, and
+        # never during a call or while the phone's media owns the car audio.
+        if USBC_BOOT["ever_sound"] or player.phone_active or player.in_call:
+            return True
+        if car_conn["up"] is not True:
+            return True            # no car yet: nothing to play to
+        grace = int(load_conf().get("USBC_REPLUG_GRACE", "60") or 60)
+        if time.monotonic() - USBC_BOOT["since"] < grace:
+            return True            # let the SMO finish booting first
+        configured, card = usbc_host_state()
+        link = app_link_live()
+        want = player.app_state == "Playing" or player.status == "Playing"
+        # Stuck if the host isn't using the card: it never enumerated / the app
+        # serial never came up, or it is configured but silent while we want to
+        # play. A booted, ready SMO shows up as link-live + audio within the
+        # grace window, so reaching here means the link is genuinely dead.
+        stuck = (not configured) or (not card) or (not link) or (want and not player.present)
+        if not stuck:
+            return True
+        if not USBC_BOOT["said"]:
+            USBC_BOOT["said"] = True
+            log(f"USB-C: no audio since this car start (host {'configured' if configured else 'not configured'}, "
+                f"card {'present' if card else 'missing'}, app link {'live' if link else 'down'}) "
+                f"- will re-advertise the gadget to wake the SMO's audio")
+        max_tries = int(load_conf().get("USBC_REPLUG_MAX", "3") or 3)
+        every = int(load_conf().get("USBC_REPLUG_EVERY", "60") or 60)
+        if USBC_BOOT["attempts"] >= max_tries:
+            return True            # gave it a fair go; leave the manual path
+        if time.monotonic() - USBC_BOOT["last"] < every:
+            return True
+        USBC_BOOT["last"] = time.monotonic()
+        USBC_BOOT["attempts"] += 1
+        log(f"USB-C cold-start re-advertise {USBC_BOOT['attempts']}/{max_tries} "
+            "(same as restarting the Pi, without the reboot)")
+        USBC_SILENT["note"] = f"auto re-plug {USBC_BOOT['attempts']}/{max_tries} (no audio since car start)"
+        USBC_SILENT["note_at"] = time.time()
+        usbc_repair(force=True)
+        return True
+
+    if MUSIC_SOURCE == "usbc":
+        GLib.timeout_add_seconds(10, usbc_boot_watchdog)
+
     if MUSIC_SOURCE == "usbc":
         PHONE["link"] = PhoneLink()
     GLib.MainLoop().run()
