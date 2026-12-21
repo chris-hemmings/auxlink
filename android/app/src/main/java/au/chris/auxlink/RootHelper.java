@@ -1,10 +1,13 @@
 package au.chris.auxlink;
 
 import android.hardware.usb.UsbDevice;
+import android.media.AudioAttributes;
 import android.os.Bundle;
 import android.os.IBinder;
 
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Runs as root, outside the app, started by RootAdb through the head unit's
@@ -25,6 +28,11 @@ import java.lang.reflect.Method;
  * now - what tapping OK on its warning does - so the app's own volume set
  * goes to 100%. (The audio service lets root do this too.)
  *
+ *   ... RootHelper route &lt;device-type&gt; &lt;address&gt;  |  route clear
+ *
+ * Tells Android to send media to that output (or to forget that), the same
+ * setting a system app uses. Forgotten at a reboot.
+ *
  * Plain Java, no app classes, no Context: it runs in a bare app_process.
  * Prints one result line: "OK ..." or "ERR ...".
  */
@@ -35,6 +43,10 @@ public final class RootHelper {
         try {
             if (args.length >= 1 && "volmax".equals(args[0])) {
                 volmax();
+                return;
+            }
+            if (args.length >= 2 && "route".equals(args[0])) {
+                route(args);
                 return;
             }
             if (args.length < 4 || !"grant".equals(args[0])) {
@@ -74,6 +86,43 @@ public final class RootHelper {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("ERR " + c.getClass().getSimpleName() + ": " + c.getMessage());
         }
+    }
+
+    /** Set (or clear) the preferred output of the strategy media plays on. */
+    private static void route(String[] args) throws Exception {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        IBinder b = (IBinder) sm.getMethod("getService", String.class).invoke(null, "audio");
+        if (b == null) { System.out.println("ERR no audio service"); return; }
+        Class<?> iface = Class.forName("android.media.IAudioService");
+        Object audio = Class.forName("android.media.IAudioService$Stub")
+                .getMethod("asInterface", IBinder.class).invoke(null, b);
+
+        Class<?> sc = Class.forName("android.media.audiopolicy.AudioProductStrategy");
+        List<?> all = (List<?>) sc.getMethod("getAudioProductStrategies").invoke(null);
+        AudioAttributes media = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA).build();
+        Method supports = sc.getMethod("supportsAudioAttributes", AudioAttributes.class);
+        int id = -1;
+        for (Object s : all) {
+            if ((Boolean) supports.invoke(s, media)) {
+                id = (Integer) sc.getMethod("getId").invoke(s);
+                break;
+            }
+        }
+        if (id < 0) { System.out.println("ERR no media strategy"); return; }
+
+        if ("clear".equals(args[1])) {
+            Object r = iface.getMethod("removePreferredDevicesForStrategy", int.class).invoke(audio, id);
+            System.out.println("OK cleared " + r);
+            return;
+        }
+        if (args.length < 3) { System.out.println("ERR usage: route <type> <address>"); return; }
+        Class<?> ada = Class.forName("android.media.AudioDeviceAttributes");
+        Object device = ada.getConstructor(int.class, int.class, String.class)
+                .newInstance(2 /* ROLE_OUTPUT */, Integer.parseInt(args[1]), args[2]);
+        Object r = iface.getMethod("setPreferredDevicesForStrategy", int.class, List.class)
+                .invoke(audio, id, Collections.singletonList(device));
+        System.out.println(Integer.valueOf(0).equals(r) ? "OK routed" : "ERR audio service said " + r);
     }
 
     /** IAudioService.disableSafeMediaVolume(callingPackage): the warning's OK. */

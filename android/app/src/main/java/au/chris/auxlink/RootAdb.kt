@@ -73,7 +73,8 @@ object RootAdb {
         val app = ctx.applicationContext
         val link = UsbLink(app)
         if (link.findDevice() == null || link.permitted()) return
-        if (!adbOn(app)) return
+        // Without adb nothing can grant it for us: Android's prompt must work.
+        if (!adbOn(app)) { attachPrompt(app, true); return }
         val t = SystemClock.elapsedRealtime()
         if (!now && t < nextTry) return
         if (!busy.compareAndSet(false, true)) return
@@ -198,6 +199,68 @@ object RootAdb {
             false
         } finally {
             try { d.close() } catch (_: Exception) {}
+        }
+    }
+
+    private val routeBusy = AtomicBoolean(false)
+
+    /** What the last sound-routing attempt found. */
+    @Volatile var routeStatus = ""
+        private set
+
+    /**
+     * Asks Android (as root, in the background) to send media to the USB
+     * output of [type] at [address]. False if it wasn't even tried.
+     */
+    fun setRoute(ctx: Context, type: Int, address: String): Boolean {
+        // The address goes on a shell command line inside single quotes.
+        if (address.contains('\'')) return false
+        return route(ctx, "route $type '$address'")
+    }
+
+    /** Back to Android's own choice of output. */
+    fun clearRoute(ctx: Context) { route(ctx, "route clear") }
+
+    private fun route(ctx: Context, args: String): Boolean {
+        val app = ctx.applicationContext
+        if (!adbOn(app) || !routeBusy.compareAndSet(false, true)) return false
+        Thread {
+            try {
+                synchronized(lock) {
+                    val d = rootShell(app)
+                    if (d == null) routeStatus = status
+                    else try {
+                        // Developer option "Disable USB audio routing": off.
+                        d.sh("settings put secure usb_audio_automatic_routing_disabled 0")
+                        routeStatus = helper(app, d, args)
+                        Log.i(TAG, "route helper: $routeStatus")
+                    } finally {
+                        try { d.close() } catch (_: Exception) {}
+                    }
+                }
+            } catch (e: Throwable) {
+                routeStatus = "root adb failed: ${e.message}"
+                Log.w(TAG, routeStatus)
+            } finally {
+                routeBusy.set(false)
+            }
+        }.apply { isDaemon = true; name = "root-adb-route" }.start()
+        return true
+    }
+
+    /**
+     * After a boot: make sure notification access and the other settings are
+     * on, without waiting for a USB permission to be missing. Blocks, so call
+     * it off the main thread. False if root adb isn't available (yet).
+     */
+    fun ensureSetup(ctx: Context): Boolean {
+        val app = ctx.applicationContext
+        if (!adbOn(app)) return false
+        return synchronized(lock) {
+            val d = rootShell(app) ?: return false
+            try { extras(app, d); true } finally {
+                try { d.close() } catch (_: Exception) {}
+            }
         }
     }
 

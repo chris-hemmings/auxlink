@@ -429,6 +429,7 @@ class NowPlayingService : NotificationListenerService() {
             if (beats == 0) overlayWasOn = try { Settings.canDrawOverlays(this@NowPlayingService) }
             catch (_: Exception) { null }
             pickController()          // also resends (clears lastLine, pushes)
+            checkAudioRoute()         // is the sound really going to the car?
             // Nothing playing anywhere: say "still here" anyway, so the XIAO
             // sees the app has its USB link (else it replugs to get it one).
             if (controller == null) io.execute { sendLine("{\"cmd\":\"ping\",\"ctl\":2}") }
@@ -450,9 +451,62 @@ class NowPlayingService : NotificationListenerService() {
         }
     }
 
+    private var routeProblem: String? = null
+    private var routeBadSince = 0L
+    private var routeAlerted = false
+
+    /** Keep media on the USB card; show it, and say so once, if it isn't. */
+    private fun checkAudioRoute() {
+        if (forwarderOnly) return
+        try {
+            AudioRoute.check(this)
+            val problem = AudioRoute.problem(this)
+            if (problem != routeProblem) {
+                routeProblem = problem
+                goForeground()
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            if (problem == null) {
+                routeBadSince = 0
+                if (routeAlerted) { routeAlerted = false; nm.cancel(NOTIF_ROUTE) }
+                return
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (routeBadSince == 0L) routeBadSince = now
+            val playing = controller?.playbackState?.state == PlaybackState.STATE_PLAYING
+            // Only once it matters (something is playing) and has lasted.
+            if (routeAlerted || !playing || now - routeBadSince < 20_000L) return
+            routeAlerted = true
+            nm.createNotificationChannel(NotificationChannel(
+                "route", "Sound not reaching the car", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(
+                this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            nm.notify(NOTIF_ROUTE, Notification.Builder(this, "route")
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle("No sound to the car")
+                .setContentText(problem)
+                .setStyle(Notification.BigTextStyle().bigText(problem))
+                .setContentIntent(open)
+                .build())
+        } catch (e: Exception) {
+            Log.w(TAG, "audio route: ${e.message}")
+        }
+    }
+
+    private val audioDevices = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>) = changed()
+        override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>) = changed()
+        private fun changed() {
+            AudioRoute.reset()
+            // A moment for Android to finish switching outputs.
+            main.postDelayed({ checkAudioRoute() }, 1500)
+        }
+    }
+
     private var overlayWasOn: Boolean? = null
     private var lastOverlayNudgeMs = 0L
     private val NOTIF_OVERLAY = 7
+    private val NOTIF_ROUTE = 8
 
     /** If "Display over other apps" flips off, nudge with a high-priority
      *  notification (call / text banners need it). */
@@ -1922,11 +1976,12 @@ class NowPlayingService : NotificationListenerService() {
             val path = flowText()
             val b = Notification.Builder(this, "running")
                 .setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle("Phone Link connected")
-                .setContentText(path?.first ?: "Sending what's playing to the car")
+                .setContentTitle(if (routeProblem == null) "Phone Link connected" else "No sound to the car")
+                .setContentText(routeProblem ?: path?.first ?: "Sending what's playing to the car")
                 .setContentIntent(open)
                 .setOngoing(true)
-            path?.let { b.setStyle(Notification.BigTextStyle().bigText(it.second)) }
+            val big = listOfNotNull(routeProblem, path?.second).joinToString("\n")
+            if (big.isNotEmpty()) b.setStyle(Notification.BigTextStyle().bigText(big))
             val n = b.build()
             if (Build.VERSION.SDK_INT >= 29) {
                 // Add the location type only once the permission is granted, so
@@ -1935,7 +1990,11 @@ class NowPlayingService : NotificationListenerService() {
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 if (Build.VERSION.SDK_INT >= 30 && LocationWatch.hasPermission(this))
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                startForeground(1, n, type)
+                try { startForeground(1, n, type) } catch (e: Exception) {
+                    // "location" can be refused when started in the background.
+                    Log.w(TAG, "foreground with location: ${e.message}")
+                    startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                }
             } else startForeground(1, n)
         } catch (e: Exception) {
             Log.w(TAG, "could not keep a running notification: ${e.message}")
@@ -1995,6 +2054,10 @@ class NowPlayingService : NotificationListenerService() {
         }
         startLocationWatch()
         pickController()
+        getSystemService(android.media.AudioManager::class.java)?.let {
+            it.unregisterAudioDeviceCallback(audioDevices)
+            it.registerAudioDeviceCallback(audioDevices, main)
+        }
         main.removeCallbacks(heartbeat)
         main.post(heartbeat)
     }
@@ -2002,6 +2065,8 @@ class NowPlayingService : NotificationListenerService() {
     /** Stop music-device behaviour (forwarder-only on the phone). */
     private fun stopMusicSide() {
         loc.stop()
+        getSystemService(android.media.AudioManager::class.java)?.unregisterAudioDeviceCallback(audioDevices)
+        routeProblem = null
         sessions?.removeOnActiveSessionsChangedListener(sessionsChanged)
         sessions = null
         controller?.unregisterCallback(callback)
@@ -2037,6 +2102,7 @@ class NowPlayingService : NotificationListenerService() {
         loc.stop()
         main.removeCallbacks(heartbeat)
         main.removeCallbacks(wifiNudge)
+        getSystemService(android.media.AudioManager::class.java)?.unregisterAudioDeviceCallback(audioDevices)
         sessions?.removeOnActiveSessionsChangedListener(sessionsChanged)
         controller?.unregisterCallback(callback)
         try { unregisterReceiver(usbEvents) } catch (_: Exception) {}

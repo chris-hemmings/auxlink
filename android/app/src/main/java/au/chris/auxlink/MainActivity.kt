@@ -985,6 +985,26 @@ class MainActivity : Activity() {
     /** "Nudge Wi-Fi when the car connects": a single switch. When the car's
      *  Bluetooth connects and this device isn't on any Wi-Fi, the service turns
      *  Wi-Fi on and re-scans so the system rejoins a known network. */
+    /** "Always send sound to the car": force media onto the USB sound card. */
+    private fun usbSoundBlock(): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(10), 0, 0) }
+        box.addView(TextView(this).apply {
+            text = "Sound to the car"; setTextColor(text1); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+        })
+        box.addView(TextView(this).apply {
+            text = "While the Pi is plugged in, tell Android to send media sound to it over USB, " +
+                "so the car isn't left silent. Needs USB debugging with root."
+            setTextColor(text2); textSize = 13f; setPadding(0, px(2), 0, px(6))
+        })
+        val sw = android.widget.Switch(this).apply {
+            text = "  Always send sound to the car"; setTextColor(text1); textSize = 14f
+            isChecked = AudioRoute.enabled(this@MainActivity)
+        }
+        sw.setOnCheckedChangeListener { _, on -> AudioRoute.setEnabled(this@MainActivity, on) }
+        box.addView(sw)
+        return box
+    }
+
     private fun wifiParkedBlock(): View {
         val p = getSharedPreferences("auxlink", MODE_PRIVATE)
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(10), 0, 0) }
@@ -1386,6 +1406,7 @@ class MainActivity : Activity() {
             else { svc.volumeMax(true); say("Volume set to full. If Android asks, tap OK.") }
         }))
         c.addView(musicTool(bannerPosBlock()))
+        c.addView(musicTool(usbSoundBlock()))
         c.addView(wifiParkedBlock())
         c.addView(piUpdateBlock())
         return c
@@ -1738,6 +1759,8 @@ class MainActivity : Activity() {
             linked -> Triple("Connected to the Pi", "Over " + NowPlayingService.linkKind.ifEmpty { "USB" } +
                 ". Track info and car buttons are working.", good)
             !running -> Triple("Starting…", "Phone Link is starting in the background.", warn)
+            NowPlayingService.instance?.isForwarderOnly() == false && AudioRoute.problem(this) != null ->
+                Triple("No sound to the car", AudioRoute.problem(this)!!, bad)
             usb != null && !UsbLink(this).permitted() -> Triple("Waiting for USB access",
                 "Tap Allow next to USB access below." +
                     RootAdb.status.let { if (it.isEmpty()) "" else "\nAutomatic (root adb): $it" }, warn)
@@ -1747,7 +1770,7 @@ class MainActivity : Activity() {
         linkTitle.text = title
         linkSub.text = sub
         linkDot.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(colour) }
-        pill.text = if (linked) "Connected" else if (hasAccess()) "Not connected" else "Setup needed"
+        pill.text = if (colour == bad && linked) "No sound" else if (linked) "Connected" else if (hasAccess()) "Not connected" else "Setup needed"
         pill.setTextColor(colour)
         pill.background = GradientDrawable().apply {
             cornerRadius = 999f; setColor(colour and 0x00FFFFFF or 0x26000000)
