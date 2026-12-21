@@ -349,10 +349,66 @@ def usbc_repair(force=False):
 
 
 # Last USB-C recovery note for Status (manual Re-plug / Check and fix only).
-# Nothing re-plugs USB-C automatically: a soft UDC toggle isn't a real unplug
-# on some head units, made a flaky link worse, and never brought a stopped
-# Phone Link back. The Pi just keeps the link up and keeps listening.
 USBC_SILENT = {"note": "", "note_at": 0.0}
+
+# Automatic USB-C re-plug (auxlink-usb-gadget.sh repair --force), for two
+# cases only; USBC_AUTO_REPLUG=0 turns it off.
+#   1. The SMO does not see the Pi at all (not configured, or no sound card).
+#      Retried for as long as it takes, further apart each time.
+#   2. Connected, the SMO says it is playing, and no sound has arrived since
+#      the Pi started (the cold-start race). A few tries only.
+# A link that is connected and has carried sound is never touched.
+USBC_AUTO = {"ever_sound": False, "tries": 0, "silent_tries": 0, "bad_since": None,
+             "last": 0.0}
+
+
+def usbc_replug_due(now, state, card, playing, present, busy, grace=60):
+    """Decide whether to re-plug now; returns the reason, or None."""
+    u = USBC_AUTO
+    if present:
+        u["ever_sound"] = True
+    missing = state != "configured" or not card
+    silent = not missing and playing and not present and not u["ever_sound"]
+    if not missing:
+        u["tries"] = 0
+    # "suspended" is a sleeping SMO, not a fault.
+    if state == "suspended" or not (missing or silent):
+        u["bad_since"] = None
+        return None
+    if u["bad_since"] is None:
+        u["bad_since"] = now
+    if busy or now - u["bad_since"] < grace:
+        return None
+    if missing:
+        wait = (60, 120, 300, 600)[min(u["tries"], 3)]
+    else:
+        if u["silent_tries"] >= 3:
+            return None
+        wait = 60
+    if u["tries"] + u["silent_tries"] and now - u["last"] < wait:
+        return None
+    u["last"] = now
+    if missing:
+        u["tries"] += 1
+        return "the SMO is not connected to the Pi" if card else "the sound card is missing"
+    u["silent_tries"] += 1
+    return "connected but silent since the Pi started"
+
+
+def usbc_host_state():
+    """(state, card): the gadget's USB state and whether the UAC sound card
+    is present. Cheap - just reads sysfs/procfs."""
+    state = ""
+    for u in glob.glob("/sys/class/udc/*/state"):
+        try:
+            state = open(u).read().strip()
+        except OSError:
+            pass
+    try:
+        card = bool(re.search(r"UAC[12]", open("/proc/asound/cards").read()))
+    except OSError:
+        card = False
+    return state, card
 
 
 class UsbcMic:
@@ -3293,6 +3349,29 @@ def main():
     player.cover_check()
     GLib.timeout_add(1000, player.cover_check)
     GLib.timeout_add(500, Notify().tick)
+
+    def usbc_watchdog():
+        conf = load_conf()
+        if conf.get("USBC_AUTO_REPLUG", "1") == "0":
+            return True
+        state, card = usbc_host_state()
+        playing = player.app_state == "Playing" or player.status == "Playing"
+        try:
+            grace = int(conf.get("USBC_REPLUG_GRACE", "60") or 60)
+        except ValueError:
+            grace = 60
+        why = usbc_replug_due(time.monotonic(), state, card, playing, player.present,
+                              player.phone_active or player.in_call, grace)
+        if why:
+            log(f"USB-C re-plug: {why}")
+            USBC_SILENT["note"] = f"auto re-plug: {why}"
+            USBC_SILENT["note_at"] = time.time()
+            usbc_repair(force=True)
+        return True
+
+    if MUSIC_SOURCE == "usbc":
+        GLib.timeout_add_seconds(10, usbc_watchdog)
+
     if MUSIC_SOURCE == "usbc":
         PHONE["link"] = PhoneLink()
     GLib.MainLoop().run()

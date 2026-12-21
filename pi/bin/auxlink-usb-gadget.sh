@@ -44,6 +44,11 @@ asaudio() {
 release_card() {
   local udc n
   udc=$(cat "$G/UDC" 2>/dev/null); [ -n "$udc" ] || return 0
+  # Safety net: whatever happens to this script (killed by a caller's time
+  # limit, say), music is started again shortly afterwards.
+  asaudio timeout 5 systemd-run --user --collect --quiet --on-active=100 \
+    systemctl --user start auxlink-audio 2>/dev/null
+  RESTART_AUDIO=1
   asaudio timeout 10 systemctl --user stop auxlink-audio 2>/dev/null
   for n in $(asaudio timeout 5 pactl list sources short 2>/dev/null | awk -v u="$udc" 'index($2, u) && $2 !~ /\.monitor$/ {print $2}'); do
     asaudio timeout 5 pactl suspend-source "$n" 1 2>/dev/null
@@ -52,19 +57,24 @@ release_card() {
     asaudio timeout 5 pactl suspend-sink "$n" 1 2>/dev/null
   done
   sleep 1
-  RESTART_AUDIO=1
+}
+resume_audio() {
+  [ "${RESTART_AUDIO:-0}" = 1 ] && asaudio systemctl --user start auxlink-audio 2>/dev/null
+  RESTART_AUDIO=0
 }
 
 teardown() {
   [ -d "$G" ] || return 0
   release_card
-  echo "" > "$G/UDC" 2>/dev/null
+  if [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
+    udc_write ""
+    [ $? = 2 ] && { echo "USB-C is stuck: reboot needed"; resume_audio; return 2; }
+  fi
   rm -f "$G"/configs/c.1/*.usb0
   rmdir "$G"/configs/c.1/strings/0x409 "$G"/configs/c.1 2>/dev/null
   rmdir "$G"/functions/* "$G"/strings/0x409 2>/dev/null
   rmdir "$G" 2>/dev/null && echo "USB-C gadget removed"
-  [ "${RESTART_AUDIO:-0}" = 1 ] && asaudio systemctl --user start auxlink-audio 2>/dev/null
-  RESTART_AUDIO=0
+  resume_audio
 }
 
 # ---------- repair ----------
@@ -79,7 +89,7 @@ wait_ok() {   # up to $1 s for the music device to connect again
 udc_write() {
   local err=/run/auxlink/udc-write.err pid i
   mkdir -p /run/auxlink; : > "$err"
-  ( echo "$1" > "$G/UDC" ) 2>"$err" & pid=$!
+  ( echo "$1" > "$G/UDC" ) 2>"$err" 9>&- & pid=$!
   for i in $(seq 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   kill -0 "$pid" 2>/dev/null && return 2
   wait "$pid" && return 0
@@ -88,6 +98,7 @@ udc_write() {
 }
 repair() {
   local check=$1 st rc force=no
+  trap resume_audio EXIT
   [ "$check" = --force ] && force=yes
   [ "${MUSIC_SOURCE:-wired}" = usbc ] || { echo "OK    USB-C is not the music source"; return 0; }
   if [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; then
@@ -115,8 +126,7 @@ repair() {
     sleep 1
     udc_write "$(ls /sys/class/udc | head -1)"; rc=$?
     [ $rc = 2 ] && { echo "FAIL  USB-C is stuck: reboot the Pi (sudo reboot)"; event "USB-C stuck: reboot needed"; return 2; }
-    [ "${RESTART_AUDIO:-0}" = 1 ] && asaudio systemctl --user start auxlink-audio 2>/dev/null
-    RESTART_AUDIO=0
+    resume_audio
     if wait_ok 8; then echo "OK    USB-C reconnected"; event "USB-C reconnected (re-plug${force:+, forced})"; return 0; fi
   fi
   echo "      fixing: rebuilding the USB-C connection"
@@ -139,6 +149,12 @@ fi
 modprobe libcomposite 2>/dev/null
 mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+# Early in a boot the controller may not be registered yet: give it a while.
+if [ -z "$UDC" ] && grep -qxF "$OVERLAY" "$BOOT_CONFIG" 2>/dev/null; then
+  for _ in $(seq 30); do
+    sleep 1; UDC=$(ls /sys/class/udc 2>/dev/null | head -1); [ -n "$UDC" ] && break
+  done
+fi
 if [ -z "$UDC" ]; then
   # The USB-C port only becomes a device with this line in config.txt (the
   # setup page adds it when USB-C is chosen; make sure, whatever happened).
@@ -148,7 +164,8 @@ if [ -z "$UDC" ]; then
     echo "Added $OVERLAY to $BOOT_CONFIG: reboot once to finish setting up USB-C"
     event "USB-C mode set up: reboot once to finish"
   else
-    echo "No USB device controller yet: reboot once to finish setting up USB-C"
+    echo "No USB device controller yet; trying again shortly"
+    exit 1
   fi
   exit 0
 fi

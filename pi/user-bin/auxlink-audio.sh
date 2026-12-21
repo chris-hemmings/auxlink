@@ -590,6 +590,8 @@ hub_stream() {
     fi
   fi
 
+  check_links || return
+
   # ---- automatic heals ----
   # Bypassed by default (HUB_HEALS=0): while the hub keeps the car stream open
   # and running, these preventive rebuilds (link re-check, car stereo re-check,
@@ -673,6 +675,88 @@ hub_stream() {
   nap 2
 }
 
+# ===== Self-heal =======================================================
+# The car is connected but there is no way to play to it (no music channel,
+# a profile that will not switch, no output, or audio links that keep going
+# missing). Restarting the audio programs is what clears it by hand, so do
+# that - and never give up: the wait grows from 30 s to 5 min, and the count
+# is forgotten 15 min after the last restart.
+STUCK_SINCE=0
+STUCK_FILE=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/auxlink-stuck-heals
+heal_count() {
+  local t n
+  t=$(stat -c %Y "$STUCK_FILE" 2>/dev/null) || { echo 0; return; }
+  [ $(( $(date +%s) - t )) -lt 900 ] || { echo 0; return; }
+  n=$(cat "$STUCK_FILE" 2>/dev/null); echo "${n:-0}"
+}
+heal_wait() { case "$1" in 0) echo 30 ;; 1) echo 60 ;; 2) echo 120 ;; *) echo 300 ;; esac; }
+save_stuck() {   # what it looked like, for later (newest 10 kept)
+  local d=$HOME/auxlink-stuck f
+  mkdir -p "$d"; f=$d/$(date +%Y%m%d-%H%M%S).log
+  {
+    echo "$1"
+    timeout 5 hcitool con; timeout 5 hciconfig -a
+    timeout 5 pactl list cards; timeout 5 pactl list sinks short
+    timeout 5 pw-link -l
+    timeout 10 journalctl --user -u wireplumber -u pipewire -u auxlink-audio -n 150 --no-pager
+  } >"$f" 2>&1
+  ls -1t "$d"/*.log 2>/dev/null | tail -n +11 | xargs -r rm -f
+}
+heal_audio() {   # $1 = why. Ends this script; systemd starts it again.
+  local n; n=$(heal_count)
+  echo "Stuck: $1. Restarting the audio programs (time $((n + 1)))"
+  echo "$(date +%H:%M:%S) Music was stuck ($1): restarted the audio" >> /run/auxlink/events.log 2>/dev/null
+  echo $((n + 1)) > "$STUCK_FILE"
+  save_stuck "$1"
+  stop_loop
+  systemctl --user restart wireplumber pipewire pipewire-pulse
+  exit 0
+}
+stuck() {   # call on every pass that cannot reach the car
+  local now; now=$(date +%s)
+  if car_busy || pairing_active; then STUCK_SINCE=0; return; fi
+  [ "$STUCK_SINCE" = 0 ] && STUCK_SINCE=$now
+  [ $((now - STUCK_SINCE)) -ge "$(heal_wait "$(heal_count)")" ] || return 0
+  heal_audio "$1"
+}
+# Both halves of the hub path still wired up? Checked for the whole drive,
+# not only at start-up: a lost link is silence while everything looks fine.
+NEXT_LINK=0; LINK_BAD=0; LINK_REBUILDS=0
+# Set once the check has passed on this Pi. Until then a failing check may be
+# the check's own fault, so it never restarts the audio on its say-so.
+LINKS_SEEN=$HOME/.local/state/auxlink/links-ok
+check_links() {
+  local now links ok=1
+  now=$(date +%s)
+  [ "$now" -ge "$NEXT_LINK" ] || return 0
+  NEXT_LINK=$((now + 5))
+  hub_silence 0        # only ever muted inside a restart, never between passes
+  links=$(timeout 5 pw-link -l 2>/dev/null)
+  [ -n "$links" ] || return 0      # cannot tell
+  hub_linked || ok=0
+  if ! phone_media && [ "$(echo "$links" | grep -c '|-> *smo_to_hub:')" -lt 2 ]; then ok=0; fi
+  if [ "$ok" = 1 ]; then
+    LINK_BAD=0; LINK_REBUILDS=0
+    [ -f "$LINKS_SEEN" ] || { mkdir -p "${LINKS_SEEN%/*}"; : > "$LINKS_SEEN"; }
+    return 0
+  fi
+  LINK_BAD=$((LINK_BAD + 1))
+  [ "$LINK_BAD" -ge 3 ] || return 0
+  LINK_BAD=0
+  car_busy && return 0
+  if [ "$LINK_REBUILDS" -ge 3 ]; then
+    [ -f "$LINKS_SEEN" ] || return 0
+    [ $(( now - $(stat -c %Y "$STUCK_FILE" 2>/dev/null || echo 0) )) -ge "$(heal_wait "$(heal_count)")" ] || return 0
+    heal_audio "audio links stay missing"
+  fi
+  LINK_REBUILDS=$((LINK_REBUILDS + 1))
+  echo "Hub: an audio link is missing; rebuilding (try $LINK_REBUILDS)"
+  [ -n "$FEED_LOOP" ] && kill "$FEED_LOOP" 2>/dev/null; FEED_LOOP=""; FEED_INPUT=""
+  [ -n "$CAR_LOOP" ] && kill "$CAR_LOOP" 2>/dev/null; CAR_LOOP=""; CAR_LOOP_SINK_ID=""
+  drop_phone_loop "audio link missing"
+  return 1
+}
+
 trap 'stop_loop; stop_meter; unmute_input' EXIT
 INPUT_CACHE=""; INPUT_CACHE_FOR=""; NEXT_PROFILE=0
 
@@ -745,6 +829,7 @@ while true; do
       [ -n "$LOOP" ] && echo "Car disconnected"
       stop_loop
     fi
+    STUCK_SINCE=0
     sleep 2; continue
   fi
   if [ "$GONE" -ge 2 ]; then
@@ -767,6 +852,7 @@ while true; do
       NO_CARD=0
     fi
     NEXT_PROFILE=0
+    stuck "the music channel will not open"
     sleep 2; continue
   fi
   NO_CARD=0
@@ -791,7 +877,8 @@ while true; do
       # Count every SBC-XQ attempt (per boot): a car that refuses it, or
       # quietly stays on SBC, gets plain SBC after two tries.
       [ "$WANT" = a2dp-sink-sbc_xq ] && XQ_FAILS=$((XQ_FAILS + 1))
-      timeout 5 pactl set-card-profile "$CARD" "$WANT" 2>/dev/null
+      timeout 5 pactl set-card-profile "$CARD" "$WANT" || echo "Profile switch to $WANT failed"
+      stuck "the car will not switch to $WANT"
       sleep 2; continue
     fi
     [ "$ACTIVE" = "$WANT" ] && NEXT_PROFILE=$(( $(date +%s) + 30 ))
@@ -802,8 +889,9 @@ while true; do
   SINK_ID=$(echo "$LINE" | cut -f1)
   SINK_STATE=$(echo "$LINE" | awk '{print $NF}')   # RUNNING / IDLE / SUSPENDED
   if [ -z "$SINK" ]; then
-    stop_loop; sleep 2; continue
+    stop_loop; stuck "no output for the car"; sleep 2; continue
   fi
+  STUCK_SINCE=0
 
   if [ -n "$LOOP_SINK_ID" ] && [ "$SINK_ID" != "$LOOP_SINK_ID" ]; then
     echo "Car output was recreated; restarting the stream"

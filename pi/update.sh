@@ -92,9 +92,9 @@ systemctl enable auxlink-cover auxlink-usb-gadget auxlink-map auxlink-debug >/de
 # USB-C source in use: leave its gadget up (taking it down cuts the music
 # device off). Otherwise restart, which removes a gadget left from before.
 if grep -q '^MUSIC_SOURCE=usbc' /etc/auxlink.conf; then
-  systemctl start auxlink-usb-gadget
+  systemctl start auxlink-usb-gadget || true
 else
-  systemctl restart auxlink-usb-gadget
+  systemctl restart auxlink-usb-gadget || true
 fi
 systemctl restart auxlink-pairing auxlink-reconnect hfp-relay auxlink-media auxlink-web auxlink-cover auxlink-debug
 # The car's messages service only when it changed: while it is gone the car
