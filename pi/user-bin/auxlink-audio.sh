@@ -85,6 +85,10 @@ FEED_LOOP=""; FEED_INPUT=""; CAR_LOOP=""; CAR_LOOP_SINK_ID=""; CAR_LOOP_STARTED=
 PHONE_LOOP=""; PHONE_LOOP_SRC=""; PHONE_LOOP_SINK_ID=""; PHONE_SRC=""
 HUB_MODE=""   # which path ran last iteration (1=hub, 0=classic), to switch cleanly
 HUB_FRESH=0   # recreate the hub once per start so property changes take effect
+# Self-heal for a car link that stays stuck (profile switch or channel open
+# that never takes). Kept in a file: healing restarts this script.
+STUCK_FILE=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/auxlink-stuck-heals
+STUCK=0      # failed attempts since the last healthy car output
 XQ_FAILS=0   # SBC-XQ attempts since this script started (never reset by a disconnect)
 INPUT=""; INPUT_SAID=""
 # A Bluetooth music source must become an INPUT (not a stream WirePlumber
@@ -144,6 +148,45 @@ monitor.bluez.rules = [
 
 # A phone call, or the car's mic borrowed for voice search (the car is in
 # call mode for that too).
+# Keep what things looked like while stuck, so the cause can be fixed.
+save_stuck() {
+  local dir=$HOME/auxlink-stuck f
+  mkdir -p "$dir"
+  f=$dir/$(date +%Y%m%d-%H%M%S).log
+  {
+    echo "== $1"; hcitool con; hciconfig
+    echo "== cards"; timeout 5 pactl list cards
+    echo "== sinks"; timeout 5 pactl list short sinks
+    echo "== bluetooth"; journalctl -b -u bluetooth -n 150 --no-pager
+    echo "== wireplumber"; journalctl --user -b -u wireplumber -n 150 --no-pager
+  } > "$f" 2>&1
+  ls -1t "$dir"/*.log 2>/dev/null | tail -n +11 | xargs -r rm -f
+  echo "Stuck details saved to $f"
+}
+# Called on each failed attempt. After 5: restart the audio stack (what fixes
+# it by hand). Still stuck after that: drop the car's link so it reconnects.
+# Three heals at most until the car output works again. Never during a call.
+stuck() {
+  STUCK=$((STUCK + 1))
+  [ "$STUCK" -ge 5 ] || return 0
+  car_busy && return 0
+  STUCK=0
+  local n; n=$(cat "$STUCK_FILE" 2>/dev/null || echo 0)
+  [ "$n" -lt 3 ] || return 0
+  echo $((n + 1)) > "$STUCK_FILE"
+  save_stuck "$1"
+  if [ "$n" = 1 ]; then
+    echo "Still stuck: reconnecting the car"
+    timeout 25 $BT "$CAR_ADAPTER" "$CAR" disconnect >/dev/null 2>&1
+    sleep 3
+    timeout 25 $BT "$CAR_ADAPTER" "$CAR" connect >/dev/null 2>&1
+  else
+    echo "Car link stuck ($1): restarting the audio services"
+    stop_loop
+    systemctl --user restart wireplumber pipewire
+    exit 0    # systemd starts this script again (Restart=always)
+  fi
+}
 car_busy() { in_call || [ "$(cat /run/auxlink/mic-active 2>/dev/null)" = 1 ]; }
 # The phone's own media has taken over the car audio (auxlink-media decides
 # this): stop the SMO loopback so they don't play at once, but DON'T suspend
@@ -596,6 +639,7 @@ while true; do
       echo "Car connected without music; opening the A2DP channel"
       timeout 25 $BT "$CAR_ADAPTER" "$CAR" connect "$A2DP_SINK_UUID" >/dev/null 2>&1
       NO_CARD=0
+      stuck "the music channel does not open"
     fi
     sleep 2; continue
   fi
@@ -618,7 +662,8 @@ while true; do
     # Count every SBC-XQ attempt (per boot): a car that refuses it, or
     # quietly stays on SBC, gets plain SBC after two tries.
     [ "$WANT" = a2dp-sink-sbc_xq ] && XQ_FAILS=$((XQ_FAILS + 1))
-    timeout 5 pactl set-card-profile "$CARD" "$WANT" 2>/dev/null
+    timeout 5 pactl set-card-profile "$CARD" "$WANT"   # errors go to the log
+    stuck "the car will not switch to $WANT"
     sleep 2; continue
   fi
 
@@ -627,8 +672,9 @@ while true; do
   SINK_ID=$(echo "$LINE" | cut -f1)
   SINK_STATE=$(echo "$LINE" | awk '{print $NF}')   # RUNNING / IDLE / SUSPENDED
   if [ -z "$SINK" ]; then
-    stop_loop; sleep 2; continue
+    stop_loop; stuck "no car output"; sleep 2; continue
   fi
+  STUCK=0; rm -f "$STUCK_FILE"
 
   if [ -n "$LOOP_SINK_ID" ] && [ "$SINK_ID" != "$LOOP_SINK_ID" ]; then
     echo "Car output was recreated; restarting the stream"
