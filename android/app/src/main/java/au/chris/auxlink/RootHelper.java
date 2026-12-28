@@ -1,9 +1,16 @@
 package au.chris.auxlink;
 
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.content.Context;
 import android.hardware.usb.UsbDevice;
 import android.media.AudioAttributes;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
@@ -33,7 +40,13 @@ import java.util.List;
  * Tells Android to send media to that output (or to forget that), the same
  * setting a system app uses. Forgotten at a reboot.
  *
- * Plain Java, no app classes, no Context: it runs in a bare app_process.
+ *   ... RootHelper phone
+ *
+ * Connects the messages (MAP client) and contacts (PBAP client) profiles to
+ * every connected phone. Android doesn't do that by itself on a head unit that
+ * isn't Android Automotive, and apps aren't allowed to.
+ *
+ * Plain Java, no app classes: it runs in a bare app_process.
  * Prints one result line: "OK ..." or "ERR ...".
  */
 public final class RootHelper {
@@ -41,6 +54,10 @@ public final class RootHelper {
 
     public static void main(String[] args) {
         try {
+            if (args.length >= 1 && "phone".equals(args[0])) {
+                phone();
+                return;
+            }
             if (args.length >= 1 && "volmax".equals(args[0])) {
                 volmax();
                 return;
@@ -86,6 +103,58 @@ public final class RootHelper {
             Throwable c = t.getCause() != null ? t.getCause() : t;
             System.out.println("ERR " + c.getClass().getSimpleName() + ": " + c.getMessage());
         }
+    }
+
+    private static final int PBAP_CLIENT = 17;
+    private static final int MAP_CLIENT = 18;
+
+    /** See "phone" above. Exits the process itself: the Bluetooth callbacks
+     *  need a running looper. */
+    private static void phone() throws Exception {
+        Looper.prepareMainLooper();
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        Object thread = at.getMethod("systemMain").invoke(null);
+        final Context ctx = (Context) at.getMethod("getSystemContext").invoke(thread);
+        try {
+            at.getMethod("initializeMainlineModules").invoke(null);
+        } catch (Throwable ignored) {
+            // Already done, or an Android that doesn't need it.
+        }
+        final BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        final int[] waiting = {2};
+        BluetoothProfile.ServiceListener listener = new BluetoothProfile.ServiceListener() {
+            @Override public void onServiceConnected(int id, BluetoothProfile proxy) {
+                String name = id == MAP_CLIENT ? "messages" : "contacts";
+                try {
+                    Method policy = proxy.getClass().getMethod(
+                            "setConnectionPolicy", BluetoothDevice.class, int.class);
+                    int n = 0;
+                    for (BluetoothDevice d : adapter.getBondedDevices()) {
+                        BluetoothClass c = d.getBluetoothClass();
+                        if (c == null || c.getMajorDeviceClass() != BluetoothClass.Device.Major.PHONE) continue;
+                        if (!(Boolean) BluetoothDevice.class.getMethod("isConnected").invoke(d)) continue;
+                        // 100 = allowed; setting it also connects.
+                        policy.invoke(proxy, d, 100);
+                        n++;
+                    }
+                    System.out.println("OK " + name + " " + n);
+                } catch (Throwable t) {
+                    Throwable c = t.getCause() != null ? t.getCause() : t;
+                    System.out.println("ERR " + name + " " + c);
+                }
+                // A moment for the request to reach the Bluetooth process.
+                if (--waiting[0] == 0) new Handler(Looper.getMainLooper())
+                        .postDelayed(() -> System.exit(0), 2000);
+            }
+            @Override public void onServiceDisconnected(int id) {}
+        };
+        adapter.getProfileProxy(ctx, listener, MAP_CLIENT);
+        adapter.getProfileProxy(ctx, listener, PBAP_CLIENT);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            System.out.println("ERR Bluetooth didn't answer");
+            System.exit(1);
+        }, 10000);
+        Looper.loop();
     }
 
     /** Set (or clear) the preferred output of the strategy media plays on. */

@@ -384,6 +384,10 @@ class NowPlayingService : NotificationListenerService() {
         }
     }
 
+    private val connectPhone = Runnable {
+        Thread { RootAdb.connectPhone(this) }.start()
+    }
+
     /** Phone↔Pi ACL drop: tear down notif RFCOMM so we don't keep a zombie. */
     private val btAclEvents = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -395,6 +399,13 @@ class NowPlayingService : NotificationListenerService() {
             else @Suppress("DEPRECATION")
                 i.getParcelableExtra(android.bluetooth.BluetoothDevice.EXTRA_DEVICE)
             val addr = dev?.address ?: return
+            if (i.action == android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED &&
+                prefs().getBoolean(CarArtProxy.PREF, false)) {
+                // Straight-to-the-car mode: once the phone has settled, connect
+                // its messages and contacts.
+                main.removeCallbacks(connectPhone)
+                main.postDelayed(connectPhone, 15_000)
+            }
             if (i.action == android.bluetooth.BluetoothDevice.ACTION_ACL_DISCONNECTED) {
                 notifLink?.dropIfPeer(addr)
                 Log.i(TAG, "ACL disconnected $addr — dropped notif RFCOMM if it matched")

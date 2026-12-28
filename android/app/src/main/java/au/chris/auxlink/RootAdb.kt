@@ -306,6 +306,23 @@ object RootAdb {
         }
     }
 
+    /** Connects messages and contacts to the phone (see RootHelper "phone").
+     *  Blocks, so call it off the main thread. */
+    fun connectPhone(ctx: Context) {
+        val app = ctx.applicationContext
+        if (!adbOn(app)) return
+        synchronized(lock) {
+            val d = rootShell(app) ?: return
+            try {
+                Log.i(TAG, "phone: " + helper(app, d, "phone"))
+            } catch (e: Exception) {
+                Log.w(TAG, "phone: ${e.message}")
+            } finally {
+                try { d.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
     private val volBusy = AtomicBoolean(false)
     @Volatile private var volNextTry = 0L
 

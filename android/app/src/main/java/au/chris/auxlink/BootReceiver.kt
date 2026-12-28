@@ -26,7 +26,11 @@ class BootReceiver : BroadcastReceiver() {
                 NowPlayingService.rebindIfDown(app, "boot or update")
                 if (app.getSharedPreferences("auxlink", Context.MODE_PRIVATE)
                         .getBoolean(CarArtProxy.PREF, false)) {
-                    RootAdb.applyDirectBt(app)
+                    if (RootAdb.applyDirectBt(app)) {
+                        // The phone may have connected before we could see it.
+                        Thread.sleep(3000)
+                        RootAdb.connectPhone(app)
+                    }
                 }
                 RootAdb.maybeGrant(app, "boot", now = true)
             } catch (e: Exception) {
