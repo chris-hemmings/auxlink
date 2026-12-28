@@ -43,7 +43,7 @@ import java.util.List;
  *   ... RootHelper phone
  *
  * Connects the messages (MAP client) and contacts (PBAP client) profiles to
- * every connected phone. Android doesn't do that by itself on a head unit that
+ * every paired phone. Android doesn't do that by itself on a head unit that
  * isn't Android Automotive, and apps aren't allowed to.
  *
  * Plain Java, no app classes: it runs in a bare app_process.
@@ -129,10 +129,15 @@ public final class RootHelper {
                     Method policy = proxy.getClass().getMethod(
                             "setConnectionPolicy", BluetoothDevice.class, int.class);
                     int n = 0;
+                    System.out.println("bonded " + adapter.getBondedDevices().size()
+                            + ", Bluetooth on " + adapter.isEnabled());
                     for (BluetoothDevice d : adapter.getBondedDevices()) {
                         BluetoothClass c = d.getBluetoothClass();
-                        if (c == null || c.getMajorDeviceClass() != BluetoothClass.Device.Major.PHONE) continue;
-                        if (!(Boolean) BluetoothDevice.class.getMethod("isConnected").invoke(d)) continue;
+                        int major = c == null ? -1 : c.getMajorDeviceClass();
+                        System.out.println("device " + d.getName() + ", class " + major);
+                        // Every paired phone: one that is out of range just
+                        // fails to connect.
+                        if (major != BluetoothClass.Device.Major.PHONE) continue;
                         // 100 = allowed; setting it also connects.
                         policy.invoke(proxy, d, 100);
                         n++;
