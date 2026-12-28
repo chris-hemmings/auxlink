@@ -204,6 +204,13 @@ class BtLink(private val context: Context, private val serviceUuid: UUID = APP_U
     @Synchronized
     fun open(): Boolean {
         if (!permitted() || SystemClock.elapsedRealtime() < nextTry) return false
+        // Straight to the car: there is no Pi, so don't sweep every paired
+        // device looking for one.
+        if (context.getSharedPreferences("auxlink", Context.MODE_PRIVATE)
+                .getBoolean(CarArtProxy.PREF, false)) {
+            lastTry = "not used: connected straight to the car"; lastResult = lastTry
+            return false
+        }
         val list = candidates()
         if (list.isEmpty()) {
             // Nothing eligible yet: no paired device, or a just-bonded one is
