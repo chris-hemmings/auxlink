@@ -120,7 +120,7 @@ public final class RootHelper {
         } catch (Throwable ignored) {
             // Already done, or an Android that doesn't need it.
         }
-        final BluetoothAdapter adapter = shellAdapter();
+        final BluetoothAdapter adapter = systemAdapter();
         final int[] waiting = {2};
         BluetoothProfile.ServiceListener listener = new BluetoothProfile.ServiceListener() {
             @Override public void onServiceConnected(int id, BluetoothProfile proxy) {
@@ -163,19 +163,19 @@ public final class RootHelper {
     }
 
     /**
-     * A Bluetooth adapter used as Android's shell. As root it may list paired
-     * devices but not read their names or types (all blank), because no app
-     * package belongs to root. So become the shell user, whose package holds
-     * the Bluetooth permissions, and say so. All by reflection: hidden calls,
-     * fine in a bare app_process.
+     * A Bluetooth adapter used as Android's system user. On this head unit the
+     * person logged in is user 10, and Bluetooth only answers the active user
+     * or the system: root and shell count as user 0, so names and types come
+     * back blank ("Not allowed for non-active user and non-system..."). By
+     * reflection: hidden calls, fine in a bare app_process.
      */
-    private static BluetoothAdapter shellAdapter() throws Exception {
-        final int shell = 2000;
+    private static BluetoothAdapter systemAdapter() throws Exception {
+        final int system = 1000;
         // This thread only, which is the one that makes the Bluetooth calls.
-        Class.forName("android.system.Os").getMethod("setuid", int.class).invoke(null, shell);
+        Class.forName("android.system.Os").getMethod("setuid", int.class).invoke(null, system);
         Class<?> builder = Class.forName("android.content.AttributionSource$Builder");
-        Object b = builder.getConstructor(int.class).newInstance(shell);
-        builder.getMethod("setPackageName", String.class).invoke(b, "com.android.shell");
+        Object b = builder.getConstructor(int.class).newInstance(system);
+        builder.getMethod("setPackageName", String.class).invoke(b, "android");
         Object source = builder.getMethod("build").invoke(b);
         return (BluetoothAdapter) BluetoothAdapter.class
                 .getMethod("createAdapter", Class.forName("android.content.AttributionSource"))
