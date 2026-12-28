@@ -24,6 +24,10 @@ class BootReceiver : BroadcastReceiver() {
                     Thread.sleep(5000)
                 }
                 NowPlayingService.rebindIfDown(app, "boot or update")
+                if (app.getSharedPreferences("auxlink", Context.MODE_PRIVATE)
+                        .getBoolean(CarArtProxy.PREF, false)) {
+                    RootAdb.applyDirectBt(app)
+                }
                 RootAdb.maybeGrant(app, "boot", now = true)
             } catch (e: Exception) {
                 Log.w("SmoBoot", "boot start: ${e.message}")

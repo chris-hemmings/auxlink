@@ -341,6 +341,7 @@ class NowPlayingService : NotificationListenerService() {
     private lateinit var bt: BtLink
     private var sessions: MediaSessionManager? = null
     private var controller: MediaController? = null
+    private var carArt: CarArtProxy? = null
     private var lastLine = ""
     // Sends run here, in order, off the main thread (an image takes ~1.5 s).
     private val io = Executors.newSingleThreadExecutor()
@@ -2071,6 +2072,8 @@ class NowPlayingService : NotificationListenerService() {
         sessions = null
         controller?.unregisterCallback(callback)
         controller = null
+        carArt?.release()
+        carArt = null
         lastLine = ""
         artSentId = ""
         if (::link.isInitialized || ::bt.isInitialized) {
@@ -2098,6 +2101,8 @@ class NowPlayingService : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         instance = null
+        carArt?.release()
+        carArt = null
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         loc.stop()
         main.removeCallbacks(heartbeat)
@@ -2152,7 +2157,9 @@ class NowPlayingService : NotificationListenerService() {
         if (forwarderOnly) return
         val list = try {
             sessions?.getActiveSessions(ComponentName(this, NowPlayingService::class.java))
-        } catch (e: SecurityException) { null } ?: emptyList()
+        } catch (e: SecurityException) { null }
+            // Never follow our own car-art copy of the real player.
+            ?.filter { it.packageName != packageName } ?: emptyList()
         val playing = { c: MediaController? -> c?.playbackState?.state == PlaybackState.STATE_PLAYING }
         // Some source apps keep an active, PLAYING media session that carries
         // NO metadata and holds the media button, so it sorts first in the
@@ -2184,6 +2191,7 @@ class NowPlayingService : NotificationListenerService() {
     private fun push() {
         pushPhoneArt()            // forwarder: send this phone's own art to the Pi
         if (forwarderOnly) return
+        updateCarArt()
         val c = controller ?: return
         val md = c.metadata
         val ps = c.playbackState
@@ -2242,6 +2250,16 @@ class NowPlayingService : NotificationListenerService() {
             JSONObject().put("phoneart", JSONObject(artJson)).toString()
         } catch (_: Exception) { return }
         notifIo.execute { if (link.send(line)) phoneArtSentId = id }
+    }
+
+    /** Start, feed or stop the direct-to-car album art copy (see [CarArtProxy]). */
+    fun updateCarArt() {
+        if (!forwarderOnly && prefs().getBoolean(CarArtProxy.PREF, false)) {
+            (carArt ?: CarArtProxy(this).also { carArt = it }).update(controller)
+        } else {
+            carArt?.release()
+            carArt = null
+        }
     }
 
     /** (id, line) for the current track's artwork; cached per track. */

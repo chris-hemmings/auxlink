@@ -264,6 +264,48 @@ object RootAdb {
         }
     }
 
+    /** Bluetooth settings for connecting straight to the car (no Pi). All but
+     *  the persist. one are forgotten at every reboot. The "false" ones free
+     *  L2CAP slots: without them there is none left to connect to the phone's
+     *  messages ("no RCB available"). */
+    private val directBtProps = listOf(
+        "bluetooth.profile.map.client.enabled" to "true",
+        "bluetooth.profile.pbap.client.enabled" to "true",
+        "bluetooth.profile.opp.enabled" to "false",
+        "bluetooth.profile.pan.nap.enabled" to "false",
+        "bluetooth.profile.pan.panu.enabled" to "false",
+        "bluetooth.profile.sap.server.enabled" to "false",
+        "bluetooth.profile.hid.device.enabled" to "false",
+        "persist.bluetooth.avrcpversion" to "avrcp16",
+    )
+
+    /**
+     * Applies [directBtProps] and restarts Bluetooth, only if something needs
+     * changing. Blocks, so call it off the main thread. False if root adb
+     * isn't available (yet).
+     */
+    fun applyDirectBt(ctx: Context): Boolean {
+        val app = ctx.applicationContext
+        if (!adbOn(app)) return false
+        return synchronized(lock) {
+            val d = rootShell(app) ?: return false
+            try {
+                val wrong = directBtProps.filter { (k, v) -> d.sh("getprop $k") != v }
+                if (wrong.isNotEmpty()) {
+                    for ((k, v) in wrong) d.sh("setprop $k $v")
+                    Log.i(TAG, "direct Bluetooth: set ${wrong.size} properties, restarting Bluetooth")
+                    d.sh("cmd bluetooth_manager disable; sleep 5; cmd bluetooth_manager enable")
+                }
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "direct Bluetooth: ${e.message}")
+                false
+            } finally {
+                try { d.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
     private val volBusy = AtomicBoolean(false)
     @Volatile private var volNextTry = 0L
 

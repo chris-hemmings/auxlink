@@ -1028,6 +1028,34 @@ class MainActivity : Activity() {
         return box
     }
 
+    private fun carArtBlock(): View {
+        val p = getSharedPreferences("auxlink", MODE_PRIVATE)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(10), 0, 0) }
+        box.addView(TextView(this).apply {
+            text = "Straight to the car (no Pi)"; setTextColor(text1); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+        })
+        box.addView(TextView(this).apply {
+            text = "For when this device is connected straight to the car over Bluetooth: sends album art, " +
+                "and after each reboot turns on phone messages and contacts (this turns off Bluetooth " +
+                "tethering and file sending). Needs root. Leave it off when the Pi is in use."
+            setTextColor(text2); textSize = 13f; setPadding(0, px(2), 0, px(6))
+        })
+        val sw = android.widget.Switch(this).apply {
+            text = "  Connect straight to the car"; setTextColor(text1); textSize = 14f
+            isChecked = p.getBoolean(CarArtProxy.PREF, false)
+        }
+        sw.setOnCheckedChangeListener { _, on ->
+            p.edit().putBoolean(CarArtProxy.PREF, on).apply()
+            NowPlayingService.instance?.updateCarArt()
+            if (on) Thread {
+                if (!RootAdb.applyDirectBt(this@MainActivity))
+                    runOnUiThread { say("Couldn't change Bluetooth settings: ${RootAdb.status}") }
+            }.start()
+        }
+        box.addView(sw)
+        return box
+    }
+
     // ----------------------------------------------------- Pi software update
     private val piRepo = "chris-hemmings/auxlink"
     private val piBranch = "main"
@@ -1408,6 +1436,7 @@ class MainActivity : Activity() {
         c.addView(musicTool(bannerPosBlock()))
         c.addView(musicTool(usbSoundBlock()))
         c.addView(wifiParkedBlock())
+        c.addView(carArtBlock())
         c.addView(piUpdateBlock())
         return c
     }
